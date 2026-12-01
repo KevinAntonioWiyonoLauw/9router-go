@@ -152,13 +152,11 @@ func isAnthropicUpstream(provider string, cfg *providers.ProviderConfig) bool {
 	if cfg == nil {
 		return false
 	}
+
 	if cfg.UpstreamIsAnthropic {
 		return true
 	}
 	if provider != "claude" && provider != "anthropic" {
-		return false
-	}
-	if cfg == nil {
 		return false
 	}
 	targetURL := cfg.BaseURL
@@ -171,6 +169,10 @@ func isAnthropicUpstream(provider string, cfg *providers.ProviderConfig) bool {
 	}
 	return targetURL == "https://api.anthropic.com/v1/messages" ||
 		strings.HasPrefix(targetURL, "https://api.anthropic.com/v1/messages?")
+}
+
+func isMinimaxCodeProvider(provider string) bool {
+	return provider == "minimax-code" || provider == "minimax-code-global"
 }
 
 // servesClaudeMessages reports whether the provider's own endpoint speaks

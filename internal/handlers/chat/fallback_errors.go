@@ -4,8 +4,10 @@ import (
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/translator"
 	"bytes"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -179,41 +181,180 @@ func clampResetDuration(dur time.Duration) time.Duration {
 	return dur
 }
 
-// extractRetryAfter extracts a retryAfter ISO timestamp from an upstream error JSON body.
-// Checks quotaResetDelay, "Resets in X", or common field names: retryAfter, retry_after, resetsAt, resets_at.
-// Returns "" when not found or not parseable.
+const maxRetryHintDelay = 24 * time.Hour
+const maxRetryAfterInstant = 365 * 24 * time.Hour
+
+// extractRetryAfter extracts a usable reset instant or relative retry delay
+// from an upstream error JSON body.
 func extractRetryAfter(body []byte) string {
 	if dur, ok := extractResetDuration(body); ok {
 		return time.Now().UTC().Add(dur).Format(time.RFC3339)
 	}
 	var parsed struct {
-		RetryAfter string `json:"retryAfter"`
-		RetryAlt   string `json:"retry_after"`
-		ResetsAt   string `json:"resetsAt"`
-		ResetsAlt  string `json:"resets_at"`
-		Error      struct {
-			RetryAfter string `json:"retryAfter"`
+		ResetsAt     jsontext.Value `json:"resetsAt"`
+		ResetsAlt    jsontext.Value `json:"resets_at"`
+		RetryAfter   jsontext.Value `json:"retryAfter"`
+		RetryAlt     jsontext.Value `json:"retry_after"`
+		RetryAfterMs jsontext.Value `json:"retryAfterMs"`
+		RetryAltMs   jsontext.Value `json:"retry_after_ms"`
+		Error        struct {
+			ResetsAt     jsontext.Value `json:"resetsAt"`
+			ResetsAlt    jsontext.Value `json:"resets_at"`
+			RetryAfter   jsontext.Value `json:"retryAfter"`
+			RetryAlt     jsontext.Value `json:"retry_after"`
+			RetryAfterMs jsontext.Value `json:"retryAfterMs"`
+			RetryAltMs   jsontext.Value `json:"retry_after_ms"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return ""
 	}
-	if parsed.RetryAfter != "" {
-		return parsed.RetryAfter
+
+	for _, raw := range []jsontext.Value{
+		parsed.ResetsAt, parsed.ResetsAlt, parsed.Error.ResetsAt, parsed.Error.ResetsAlt,
+	} {
+		if ts, ok := retryAfterResetInstant(raw); ok {
+			return ts
+		}
 	}
-	if parsed.RetryAlt != "" {
-		return parsed.RetryAlt
+	for _, raw := range []jsontext.Value{
+		parsed.RetryAfter, parsed.RetryAlt, parsed.Error.RetryAfter, parsed.Error.RetryAlt,
+	} {
+		if s, ok := unquoteJSON(raw); ok && strings.TrimSpace(s) != "" {
+			return s
+		}
 	}
-	if parsed.ResetsAt != "" {
-		return parsed.ResetsAt
+	for _, raw := range []jsontext.Value{
+		parsed.RetryAfterMs, parsed.RetryAltMs, parsed.Error.RetryAfterMs, parsed.Error.RetryAltMs,
+	} {
+		if ts, ok := retryAfterDelayInstant(raw, time.Millisecond); ok {
+			return ts
+		}
 	}
-	if parsed.ResetsAlt != "" {
-		return parsed.ResetsAlt
-	}
-	if parsed.Error.RetryAfter != "" {
-		return parsed.Error.RetryAfter
+	for _, raw := range []jsontext.Value{
+		parsed.RetryAlt, parsed.Error.RetryAlt, parsed.RetryAfter, parsed.Error.RetryAfter,
+	} {
+		if ts, ok := retryAfterDelayInstant(raw, time.Second); ok {
+			return ts
+		}
 	}
 	return ""
+}
+
+func retryAfterResetInstant(raw jsontext.Value) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	if raw.Kind() == '"' {
+		s, ok := unquoteJSON(raw)
+		if !ok {
+			return "", false
+		}
+		s = strings.TrimSpace(s)
+		if ts, err := time.Parse(time.RFC3339, s); err == nil {
+			return retryAfterInstantString(ts)
+		}
+		raw = jsontext.Value(strconv.Quote(s))
+	}
+	return retryAfterEpochInstant(raw)
+}
+
+func retryAfterEpochInstant(raw jsontext.Value) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	if raw.Kind() == '"' {
+		s, ok := unquoteJSON(raw)
+		if !ok {
+			return "", false
+		}
+		s = strings.TrimSpace(s)
+		if s == "" || strings.IndexFunc(s, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+			return "", false
+		}
+		raw = jsontext.Value(s)
+	}
+	secs, frac, ok := retryAfterNumber(raw)
+	if !ok {
+		return "", false
+	}
+	if secs >= 1e12 {
+		secs /= 1000
+	}
+	instant := time.Unix(secs, 0).UTC()
+	if frac != "" {
+		if ns, err := strconv.ParseInt(frac, 10, 64); err == nil {
+			instant = instant.Add(time.Duration(ns))
+		}
+	}
+	return retryAfterInstantString(instant)
+}
+
+func retryAfterDelayInstant(raw jsontext.Value, unit time.Duration) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	if raw.Kind() == '"' {
+		s, ok := unquoteJSON(raw)
+		if !ok {
+			return "", false
+		}
+		raw = jsontext.Value(strings.TrimSpace(s))
+	}
+	secs, frac, ok := retryAfterNumber(raw)
+	if !ok {
+		return "", false
+	}
+	d := time.Duration(secs) * unit
+	if frac != "" {
+		if scaled, err := strconv.ParseInt(frac, 10, 64); err == nil {
+			d += time.Duration(scaled) * unit / time.Duration(pow10Int(len(frac)))
+		}
+	}
+	if d <= 0 || d > maxRetryHintDelay {
+		return "", false
+	}
+	return time.Now().UTC().Add(d).Format(time.RFC3339), true
+}
+
+func retryAfterNumber(raw jsontext.Value) (int64, string, bool) {
+	if len(raw) == 0 || raw.Kind() == '"' {
+		return 0, "", false
+	}
+	f, err := strconv.ParseFloat(string(raw), 64)
+	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) || f <= 0 {
+		return 0, "", false
+	}
+	whole, frac, _ := strings.Cut(string(raw), ".")
+	secs, err := strconv.ParseInt(whole, 10, 64)
+	if err != nil || secs <= 0 {
+		return 0, "", false
+	}
+	return secs, frac, true
+}
+
+func unquoteJSON(raw jsontext.Value) (string, bool) {
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func pow10Int(n int) int64 {
+	p := int64(1)
+	for range n {
+		p *= 10
+	}
+	return p
+}
+
+func retryAfterInstantString(ts time.Time) (string, bool) {
+	now := time.Now()
+	if !ts.After(now) || ts.Sub(now) > maxRetryAfterInstant {
+		return "", false
+	}
+	return ts.UTC().Format(time.RFC3339), true
 }
 
 // formatRetryAfter formats an ISO timestamp into a human-readable "reset after Xm Ys" string.

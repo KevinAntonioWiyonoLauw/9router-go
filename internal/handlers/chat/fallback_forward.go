@@ -127,13 +127,16 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	if err != nil {
 		return fmt.Errorf("get config for %s/%s: %w", provider, model, err)
 	}
-	// anthropic-compatible nodes fronting a Claude model need Anthropic-Beta flags (parity #3797)
+	if claudeMessagesRequest(endpoint) {
+		providerCfg = withClaudeMessagesLane(providerCfg, connData)
+	}
+
+	// anthropic-compatible nodes fronting a Claude model need Anthropic-Beta flags (parity #3797).
+	// WithStaticHeader copies the config and the map, so the shared registry entry is never mutated.
 	if (provider == "claude" || strings.HasPrefix(provider, "anthropic-compatible-") || strings.HasPrefix(provider, "anthropic")) && strings.HasPrefix(model, "claude-") {
-		if providerCfg.StaticHeaders == nil {
-			providerCfg.StaticHeaders = make(map[string]string)
-		}
 		if _, ok := providerCfg.StaticHeaders["Anthropic-Beta"]; !ok {
-			providerCfg.StaticHeaders["Anthropic-Beta"] = "prompt-caching-scope-2026-01-05, context-management-2025-06-27"
+			providerCfg = providers.WithStaticHeader(providerCfg, "Anthropic-Beta",
+				"prompt-caching-scope-2026-01-05, context-management-2025-06-27")
 		}
 	}
 
@@ -215,13 +218,14 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	claudeNative := messagesClient && (isAnthropic ||
 		provider == "claude" || provider == "anthropic" ||
 		executor.ServesMessagesEndpoint(provider, model) ||
-		servesClaudeMessages(provider, providerCfg))
+		servesClaudeMessages(provider, providerCfg) ||
+		providerCfg.ClaudeMessagesURL != "")
 
 	// upstreamClaude is what the executor needs to translate the Claude reply
 	// back for a Chat Completions client. Anthropic's own API and a third-party
 	// Messages endpoint both answer in Claude, but only Anthropic's wants the
 	// beta query, the OAuth cloaking and the beta-flag merge below.
-	upstreamClaude := isAnthropic || servesClaudeMessages(provider, providerCfg)
+	upstreamClaude := isAnthropic || servesClaudeMessages(provider, providerCfg) || providerCfg.ClaudeMessagesURL != ""
 	compressStart := time.Now()
 	pipedBody, origTokens, savedTokens, savedPct := h.applyTokenSavers(ctx, body, claudeNative, provider, model)
 	compressDurMs := int(time.Since(compressStart).Milliseconds())
@@ -289,18 +293,14 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		)
 	}
 
-	if isAnthropic {
-		// The caller's own beta flags are merged into the upstream request
-		// instead of being dropped: a client asking for a beta the gateway does
-		// not list would be refused without ever being told why. The registry
-		// header map is shared, so this edits a request-local copy.
-		if clientBeta := handlerutil.GetClientAnthropicBeta(ctx); clientBeta != "" {
-			merged := providers.MergeAnthropicBeta(providerCfg.StaticHeaders["Anthropic-Beta"], clientBeta)
-			if merged != "" {
-				providerCfg.StaticHeaders = providers.WithAnthropicBeta(providerCfg.StaticHeaders, merged)
-			}
+	if clientBeta := handlerutil.GetClientAnthropicBeta(ctx); clientBeta != "" && (isAnthropic || upstreamClaude) && !isMinimaxCodeProvider(provider) {
+		merged := providers.MergeAnthropicBeta(providerCfg.StaticHeaders["Anthropic-Beta"], clientBeta)
+		if merged != "" {
+			providerCfg.StaticHeaders = providers.WithAnthropicBeta(providerCfg.StaticHeaders, merged)
 		}
+	}
 
+	if isAnthropic {
 		// Claude OAuth wants x-claude-code-session-id to agree with the
 		// metadata.user_id the cloak generates, otherwise the API sees two
 		// different sessions for one request.
