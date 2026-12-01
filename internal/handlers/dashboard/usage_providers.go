@@ -49,9 +49,16 @@ func (r usageResult) toResponse() map[string]any {
 		if len(r.quotas) > 0 {
 			out["quotas"] = r.quotas
 		}
+		for k, v := range r.extra {
+			out[k] = v
+		}
 		return out
 	}
-	return map[string]any{"plan": r.plan, "quotas": map[string]any{}}
+	out := map[string]any{"plan": r.plan, "quotas": map[string]any{}}
+	for k, v := range r.extra {
+		out[k] = v
+	}
+	return out
 }
 
 // fetchProviderUsage dispatches a live quota fetch for providers with a

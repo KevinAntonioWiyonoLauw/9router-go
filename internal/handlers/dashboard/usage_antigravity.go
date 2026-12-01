@@ -56,10 +56,27 @@ func antigravityDashboardHeaders(accessToken string) map[string]string {
 	}
 }
 
+// antigravityPaidTierLabels maps only the paid-tier ids verified from the
+// provider's own responses. g1-plus-tier is deliberately absent: no source
+// confirms it, and a wrong label is worse than the provider's own name.
+var antigravityPaidTierLabels = map[string]string{
+	"g1-pro-tier":        "Pro",
+	"g1-ultra-tier":      "Ultra",
+	"g1-ultra-lite-tier": "Ultra Lite",
+}
+
+const (
+	antigravityFreeTierID      = "free-tier"
+	antigravityGenericTierName = "Antigravity"
+	antigravityAmbiguousPlan   = "Free/Plus"
+)
+
 type antigravitySubInfo struct {
-	projectID  string
-	plan       string
-	paidTierID string
+	projectID     string
+	plan          string
+	ambiguousPlan bool
+	paidTierID    string
+	currentTierID string
 }
 
 // fetchAntigravitySubInfo mirrors getAntigravitySubscriptionInfo: one loadCodeAssist
@@ -74,13 +91,35 @@ func fetchAntigravitySubInfo(ctx context.Context, accessToken string) antigravit
 		return sub
 	}
 	sub.projectID = antigravityProjectID(data["cloudaicompanionProject"])
+	currentName := ""
 	if tier, _ := data["currentTier"].(map[string]any); tier != nil {
-		sub.plan, _ = tier["name"].(string)
+		currentName, _ = tier["name"].(string)
+		sub.currentTierID, _ = tier["id"].(string)
 	}
+	paidName := ""
 	if paid, _ := data["paidTier"].(map[string]any); paid != nil {
 		sub.paidTierID, _ = paid["id"].(string)
+		paidName, _ = paid["name"].(string)
 	}
+	sub.plan, sub.ambiguousPlan = sub.planLabel(paidName, currentName)
 	return sub
+}
+
+func (s antigravitySubInfo) planLabel(paidName, currentName string) (string, bool) {
+	if label, ok := antigravityPaidTierLabels[s.paidTierID]; ok {
+		return label, false
+	}
+	if s.paidTierID != "" {
+		return firstNonEmptyStr(paidName, currentName), false
+	}
+	if s.currentTierID == antigravityFreeTierID && isGenericTierName(currentName) {
+		return antigravityAmbiguousPlan, true
+	}
+	return currentName, false
+}
+
+func isGenericTierName(name string) bool {
+	return name == "" || name == antigravityGenericTierName
 }
 
 func fetchAntigravityDashboardUsage(ctx context.Context, accessToken, projectID string) usageResult {
@@ -92,6 +131,10 @@ func fetchAntigravityDashboardUsage(ctx context.Context, accessToken, projectID 
 	// An absent tier stays absent: the dashboard has to tell "the provider
 	// reported no plan" apart from a plan literally named "Unknown".
 	plan := sub.plan
+	extra := map[string]any{}
+	if sub.ambiguousPlan {
+		extra["planAmbiguous"] = true
+	}
 	headers := antigravityDashboardHeaders(accessToken)
 	reqBody := map[string]any{}
 	if pid != "" {
@@ -99,16 +142,16 @@ func fetchAntigravityDashboardUsage(ctx context.Context, accessToken, projectID 
 	}
 	status, body, err := usagePost(ctx, antigravityDailyBaseURL+"/v1internal:fetchAvailableModels", reqBody, headers)
 	if err != nil {
-		return usageResult{plan: plan, message: "Antigravity error: " + err.Error()}
+		return usageResult{plan: plan, message: "Antigravity error: " + err.Error(), extra: extra}
 	}
 	if status == http.StatusForbidden {
-		return usageResult{plan: plan, message: "Antigravity quota API access forbidden. Chat may still work."}
+		return usageResult{plan: plan, message: "Antigravity quota API access forbidden. Chat may still work.", extra: extra}
 	}
 	if status == http.StatusUnauthorized {
-		return usageResult{plan: plan, message: "Antigravity quota API authentication expired. Chat may still work."}
+		return usageResult{plan: plan, message: "Antigravity quota API authentication expired. Chat may still work.", extra: extra}
 	}
 	if status < 200 || status >= 300 {
-		return usageResult{plan: plan, message: fmt.Sprintf("Antigravity error: quota API returned %d.", status)}
+		return usageResult{plan: plan, message: fmt.Sprintf("Antigravity error: quota API returned %d.", status), extra: extra}
 	}
 	quotas := map[string]any{}
 	isFreeTier := sub.paidTierID == "" || sub.paidTierID == "free-tier"
@@ -193,7 +236,7 @@ func fetchAntigravityDashboardUsage(ctx context.Context, accessToken, projectID 
 			}
 		}
 	}
-	return usageResult{plan: plan, quotas: quotas}
+	return usageResult{plan: plan, quotas: quotas, extra: extra}
 }
 
 // fetchAntigravityDashboardWeekly mirrors antigravity-weekly.js: DAILY
