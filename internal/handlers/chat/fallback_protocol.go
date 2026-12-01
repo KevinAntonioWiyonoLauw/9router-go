@@ -23,9 +23,6 @@ func resolveCacheSource(u *translator.OpenAIUsage) string {
 	return "None"
 }
 
-// extractErrorText attempts to extract a human-readable error message from an upstream error JSON body.
-// Returns "" when the body isn't parseable or has no message field.
-
 func bodySpeaksOpenAIChat(body []byte) bool {
 	var req map[string]any
 	if err := json.Unmarshal(body, &req); err != nil {

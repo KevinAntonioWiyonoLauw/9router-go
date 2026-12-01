@@ -13,6 +13,8 @@ import (
 	"time"
 )
 
+// extractErrorText attempts to extract a human-readable error message from an upstream error JSON body.
+// Returns "" when the body isn't parseable or has no message field.
 func extractErrorText(body []byte) string {
 	var parsed struct {
 		Error struct {
